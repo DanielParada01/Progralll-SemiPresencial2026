@@ -14,14 +14,17 @@
     <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700;800;900&display=swap"
         rel="stylesheet">
 
+    <!-- Favicon -->
+    <link rel="icon" type="image/png" href="/static/img/logo.png" onerror="this.onerror=null;this.href='../img/logo.png';">
+
     <!-- CSS -->
     <link rel="stylesheet" href="/static/css/index.css" onerror="this.onerror=null;this.href='../css/index.css';">
     <link rel="stylesheet" href="/static/css/cookies_banner.css" onerror="this.onerror=null;this.href='../css/cookies_banner.css';">
     <link rel="stylesheet" href="/static/css/ia_chat.css" onerror="this.onerror=null;this.href='../css/ia_chat.css';">
 
-    <!-- Three.js for 3D Rotating Cake & Steaming Coffee -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.6.0/dist/confetti.browser.min.js"></script>
+    <!-- Three.js & Canvas Confetti alojados localmente (0 advertencias de Tracking Prevention) -->
+    <script src="/static/js/vendor/three.min.js" onerror="this.onerror=null;this.src='../js/vendor/three.min.js';"></script>
+    <script src="/static/js/vendor/confetti.browser.min.js" onerror="this.onerror=null;this.src='../js/vendor/confetti.browser.min.js';"></script>
 </head>
 
 <body>
@@ -1149,14 +1152,21 @@
             }
             animate();
 
-            window.addEventListener('resize', () => {
+            function actualizarTamano3D() {
                 if (!container) return;
                 const width = container.clientWidth;
                 const height = container.clientHeight;
-                camera.aspect = width / height;
-                camera.updateProjectionMatrix();
-                renderer.setSize(width, height);
-            });
+                if (width > 0 && height > 0) {
+                    camera.aspect = width / height;
+                    camera.updateProjectionMatrix();
+                    renderer.setSize(width, height);
+                }
+            }
+
+            window.addEventListener('resize', actualizarTamano3D);
+            if (typeof ResizeObserver !== 'undefined') {
+                new ResizeObserver(actualizarTamano3D).observe(container);
+            }
 
         })();
 

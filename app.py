@@ -1217,6 +1217,12 @@ def imagenes_estaticas_directas(archivo):
     return send_from_directory("img", archivo)
 
 
+@app.route("/favicon.ico")
+def favicon():
+    """Sirve el logotipo de la pastelería como favicon para evitar errores 404 en navegadores."""
+    return send_from_directory("img", "logo.png", mimetype="image/png")
+
+
 # ==========================================
 # PANTALLA DE BIENVENIDA / INICIO
 # ==========================================

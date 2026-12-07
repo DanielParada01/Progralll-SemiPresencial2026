@@ -399,7 +399,7 @@ body {
 
 .hero-grid {
     display: grid;
-    grid-template-columns: 1.15fr 0.85fr;
+    grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
     gap: 40px;
     align-items: center;
 }
@@ -408,6 +408,7 @@ body {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
+    min-width: 0;
 }
 
 .welcome-chip {
@@ -432,12 +433,13 @@ body {
 }
 
 .hero-title {
-    font-size: 3.4rem;
+    font-size: clamp(2.15rem, 3.6vw, 3.25rem);
     font-weight: 800;
-    line-height: 1.12;
-    letter-spacing: -1.5px;
+    line-height: 1.14;
+    letter-spacing: -1.2px;
     color: var(--text-dark);
     margin-bottom: 20px;
+    max-width: 100%;
 }
 
 .hero-title .highlight {
@@ -512,6 +514,7 @@ body {
 .hero-stage-container {
     position: relative;
     width: 100%;
+    min-width: 0;
     height: 540px;
     display: flex;
     align-items: center;
@@ -521,6 +524,7 @@ body {
 .cake-stage-card {
     position: relative;
     width: 100%;
+    min-width: 0;
     height: 100%;
     background: radial-gradient(circle at 50% 35%, #381a29 0%, #240f1a 60%, #15060e 100%);
     border-radius: var(--radius-lg);
@@ -534,14 +538,14 @@ body {
 
 .stage-badge-top {
     position: absolute;
-    top: 18px;
-    left: 20px;
+    top: 16px;
+    left: 16px;
     z-index: 10;
     background: rgba(36, 15, 26, 0.85);
     backdrop-filter: blur(8px);
-    padding: 7px 16px;
+    padding: 6px 14px;
     border-radius: var(--radius-full);
-    font-size: 0.8rem;
+    font-size: 0.76rem;
     font-weight: 700;
     color: #ffb703;
     border: 1px solid rgba(255, 183, 3, 0.4);
@@ -550,6 +554,7 @@ body {
     align-items: center;
     gap: 8px;
     pointer-events: none;
+    max-width: calc(100% - 32px);
 }
 
 .stage-badge-top .pulse-dot {
@@ -559,6 +564,7 @@ body {
     background: #10b981;
     box-shadow: 0 0 10px #10b981;
     animation: greenPulse 2s infinite;
+    flex-shrink: 0;
 }
 
 @keyframes greenPulse {
@@ -568,9 +574,16 @@ body {
 
 #cake-3d-canvas-container {
     width: 100%;
+    min-width: 0;
     height: 100%;
     cursor: grab;
     touch-action: none;
+    overflow: hidden;
+}
+
+#cake-3d-canvas-container canvas {
+    display: block;
+    max-width: 100%;
 }
 
 #cake-3d-canvas-container:active {
@@ -989,32 +1002,41 @@ body {
 /* 3D Model Switcher (Pastel vs Café vs Dúo) */
 .stage-mode-switcher {
     position: absolute;
-    top: 16px;
-    right: 16px;
+    top: 14px;
+    right: 14px;
     z-index: 20;
     display: flex;
-    background: rgba(255, 255, 255, 0.9);
+    background: rgba(255, 255, 255, 0.92);
     backdrop-filter: blur(10px);
     border: 1.5px solid rgba(239, 89, 121, 0.25);
     border-radius: var(--radius-full);
-    padding: 4px;
-    gap: 4px;
+    padding: 3px;
+    gap: 3px;
     box-shadow: 0 6px 18px rgba(0, 0, 0, 0.08);
+    max-width: calc(100% - 28px);
 }
 
 .mode-btn {
-    padding: 6px 14px;
+    padding: 5px 11px;
     border-radius: var(--radius-full);
     border: none;
     background: transparent;
     color: var(--text-dark);
-    font-size: 0.78rem;
+    font-size: 0.74rem;
     font-weight: 700;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     transition: var(--transition);
+    white-space: nowrap;
+}
+
+@media (max-width: 1280px) and (min-width: 769px) {
+    .stage-badge-top {
+        top: 56px;
+        left: 16px;
+    }
 }
 
 .mode-btn.active {
