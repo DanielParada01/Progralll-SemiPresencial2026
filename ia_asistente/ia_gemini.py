@@ -62,11 +62,16 @@ def _generar_respuesta_local_fallback(
                 f"*Para reabastecer o dar de baja productos, utiliza el módulo 'Productos' del panel.*"
             )
 
+        nota_api = (
+            "\n\n*(Nota: Puedes configurar tu `GEMINI_API_KEY` en el archivo `.env` para activar respuestas generativas completas desde Google AI Studio).*"
+            if not GEMINI_API_KEY
+            else ""
+        )
         return (
             "👋 **Panel Analítico de TWINS Bakery (Modo IA Admin)**\n\n"
             "Tengo acceso de solo lectura a tus métricas de ventas, reservas activas y existencias en inventario. "
-            "¿Deseas consultar el resumen financiero, reservas pendientes o el estado de productos críticos?\n\n"
-            "*(Nota: Puedes configurar tu `GEMINI_API_KEY` en el archivo `.env` para activar respuestas generativas completas desde Google AI Studio).*"
+            "¿Deseas consultar el resumen financiero, reservas pendientes o el estado de productos críticos?"
+            + nota_api
         )
 
     # Rol Cliente
@@ -91,12 +96,17 @@ def _generar_respuesta_local_fallback(
     prods = contexto.get("productos", [])
     if prods:
         ejemplos = "\n".join([f"- **{p['nombre']}** ({p['categoria']}): ${p['precio']:.2f} — *{p['disponibilidad']}*" for p in prods[:4]])
+        nota_api = (
+            "\n\n*(Nota: Configura `GEMINI_API_KEY` en `.env` para activar la IA en vivo de Google AI Studio).*"
+            if not GEMINI_API_KEY
+            else ""
+        )
         return (
             f"🍰 **¡Bienvenido a TWINS Bakery!**\n\n"
             f"Te comparto algunas de nuestras especialidades disponibles:\n\n"
             f"{ejemplos}\n\n"
-            f"¿Te gustaría conocer detalles de porciones, maridajes o paquetes para eventos especiales (bodas, baby shower, graduaciones)?\n\n"
-            f"*(Nota: Configura `GEMINI_API_KEY` en `.env` para activar la IA en vivo de Google AI Studio).*"
+            f"¿Te gustaría conocer detalles de porciones, maridajes o paquetes para eventos especiales (bodas, baby shower, graduaciones)?"
+            f"{nota_api}"
         )
 
     return (
@@ -189,8 +199,13 @@ def enviar_consulta_gemini(
             candidatos = datos.get("candidates", [])
             if candidatos and "content" in candidatos[0]:
                 partes = candidatos[0]["content"].get("parts", [])
-                if partes and "text" in partes[0]:
-                    return partes[0]["text"].strip()
+                textos = [
+                    p["text"].strip()
+                    for p in partes
+                    if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                ]
+                if textos:
+                    return "\n".join(textos)
             return "No fue posible generar una respuesta adecuada en este momento. Por favor, intenta de nuevo."
 
         elif response.status_code == 429:

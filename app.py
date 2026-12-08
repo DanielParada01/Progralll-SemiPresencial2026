@@ -955,14 +955,34 @@ def consultar_estado_enlace_wompi(id_enlace):
 
 def _acreditar_puntos_fidelidad_si_corresponde(cursor, conexion, reserva_id):
     """
-    Calcula y acredita puntos de fidelidad para una reserva completamente pagada o entregada.
+    Calcula y acredita puntos de fidelidad para una reserva pagada (totalmente, entregada o con pago con tarjeta).
     Reglas:
-    - 1 punto por cada $1 dólar gastado (sólo parte entera, ej. $20.99 -> 20 pts, $1.50 -> 1 pt).
-    - Excluye pedidos de Eventos y bebidas individuales sin promoción.
-    - Se acredita una única vez por pedido (evita duplicidades comprobando puntos_otorgados).
-    - Los canjes de fidelidad (es_canje_fidelidad = 1) no generan puntos.
+    - Lee puntos_por_dolar y programa_activo desde CONFIGURACION_FIDELIDAD (por defecto 1 punto por $1).
+    - Solo parte entera del monto pagado en productos participantes (ej. $20.99 -> 20 pts).
+    - Excluye pedidos de Eventos, canjes de fidelidad y productos con genera_puntos = 0.
+    - Soporta pagos parciales con tarjeta (50% anticipo + 50% saldo) acreditando únicamente la diferencia
+      aún no otorgada en HISTORIAL_PUNTOS, evitando cualquier duplicidad.
     """
     try:
+        # 0. Verificar configuración global del programa de fidelidad
+        puntos_por_dolar = 1
+        programa_activo = True
+        try:
+            cursor.execute(
+                "SELECT puntos_por_dolar, programa_activo FROM CONFIGURACION_FIDELIDAD WHERE id = 1 LIMIT 1"
+            )
+            cfg = cursor.fetchone()
+            if cfg:
+                prog_val = cfg.get("programa_activo") if isinstance(cfg, dict) else cfg[1]
+                programa_activo = bool(prog_val)
+                ppd_val = cfg.get("puntos_por_dolar") if isinstance(cfg, dict) else cfg[0]
+                puntos_por_dolar = max(1, int(ppd_val or 1))
+        except Exception:
+            pass
+
+        if not programa_activo:
+            return 0
+
         cursor.execute(
             """
             SELECT id_reserva, codigo, id_cliente, correo, total, monto_pagado,
@@ -977,22 +997,37 @@ def _acreditar_puntos_fidelidad_si_corresponde(cursor, conexion, reserva_id):
         if not res:
             return 0
 
-        # Si ya se otorgaron puntos, evitar duplicidad
-        puntos_otorgados = res.get("puntos_otorgados") if isinstance(res, dict) else res[8]
-        if puntos_otorgados:
-            return 0
-
         # Si es un canje de fidelidad, no acumula puntos
         es_canje = res.get("es_canje_fidelidad") if isinstance(res, dict) else res[7]
         if es_canje:
             return 0
 
-        total = Decimal(str((res.get("total") if isinstance(res, dict) else res[4]) or 0))
-        pagado = Decimal(str((res.get("monto_pagado") if isinstance(res, dict) else res[5]) or 0))
+        total = Decimal(str((res.get("total") if isinstance(res, dict) else res[4]) or 0)).quantize(Decimal("0.01"))
+        pagado = Decimal(str((res.get("monto_pagado") if isinstance(res, dict) else res[5]) or 0)).quantize(Decimal("0.01"))
         estado = str((res.get("estado") if isinstance(res, dict) else res[6]) or "")
+        puntos_otorgados_flag = res.get("puntos_otorgados") if isinstance(res, dict) else res[8]
 
-        # Debe estar 100% pagada o entregada con pago total
-        if pagado < total and estado != "ENTREGADA":
+        if estado == "CANCELADA":
+            return 0
+
+        if pagado <= Decimal("0.00"):
+            return 0
+
+        # Verificar si la reserva tiene algún pago con tarjeta aprobado (Wompi en línea o POS)
+        cursor.execute(
+            """
+            SELECT 1 FROM PAGO
+            WHERE id_reserva = %s
+              AND estado = 'PAGADO'
+              AND metodo_pago IN ('WOMPI', 'WOMPI_POS', 'TARJETA')
+            LIMIT 1
+            """,
+            (reserva_id,),
+        )
+        tiene_pago_tarjeta = cursor.fetchone() is not None
+
+        # Acreditar cuando el pago esté completo, la reserva entregada o exista pago con tarjeta aprobado
+        if pagado < total and estado != "ENTREGADA" and not tiene_pago_tarjeta:
             return 0
 
         # Obtener o resolver id_cliente
@@ -1009,6 +1044,25 @@ def _acreditar_puntos_fidelidad_si_corresponde(cursor, conexion, reserva_id):
                 cursor.execute("UPDATE RESERVA SET id_cliente = %s WHERE id_reserva = %s", (id_cliente, reserva_id))
 
         if not id_cliente:
+            return 0
+
+        # Consultar cuántos puntos netos ya se acreditaron para esta reserva (evita duplicados y soporta reversiones)
+        cursor.execute(
+            """
+            SELECT COALESCE(SUM(puntos), 0) AS total_acreditado
+            FROM HISTORIAL_PUNTOS
+            WHERE id_reserva = %s
+              AND COALESCE(tipo_movimiento, tipo) IN ('ACUMULACION', 'REVERSION')
+            """,
+            (reserva_id,),
+        )
+        hist_row = cursor.fetchone()
+        puntos_ya_acreditados = int(
+            (hist_row.get("total_acreditado") if isinstance(hist_row, dict) else hist_row[0]) or 0
+        )
+
+        # Compatibilidad con reservas antiguas marcadas sin historial vinculado
+        if puntos_otorgados_flag and puntos_ya_acreditados == 0:
             return 0
 
         # Calcular subtotal de productos participantes
@@ -1046,10 +1100,12 @@ def _acreditar_puntos_fidelidad_si_corresponde(cursor, conexion, reserva_id):
             subtotal_valido = total
 
         monto_para_puntos = min(subtotal_valido, pagado)
-        puntos_ganados = int(monto_para_puntos)
+        puntos_objetivo = int(monto_para_puntos) * puntos_por_dolar
+        puntos_ganados = puntos_objetivo - puntos_ya_acreditados
 
         if puntos_ganados <= 0:
-            cursor.execute("UPDATE RESERVA SET puntos_otorgados = 1 WHERE id_reserva = %s", (reserva_id,))
+            if pagado >= total and not puntos_otorgados_flag:
+                cursor.execute("UPDATE RESERVA SET puntos_otorgados = 1 WHERE id_reserva = %s", (reserva_id,))
             return 0
 
         cursor.execute(
@@ -1065,13 +1121,16 @@ def _acreditar_puntos_fidelidad_si_corresponde(cursor, conexion, reserva_id):
             (nuevo_saldo, id_cliente),
         )
 
-        cursor.execute(
-            "UPDATE RESERVA SET puntos_otorgados = 1, fecha_puntos = NOW() WHERE id_reserva = %s",
-            (reserva_id,),
-        )
+        # Marcar puntos_otorgados = 1 únicamente cuando ya se liquidó el 100% de la reserva
+        if pagado >= total:
+            cursor.execute(
+                "UPDATE RESERVA SET puntos_otorgados = 1, fecha_puntos = NOW() WHERE id_reserva = %s",
+                (reserva_id,),
+            )
 
         codigo_res = res.get("codigo") if isinstance(res, dict) else res[1]
-        desc = f"Compra completada: +{puntos_ganados} puntos (Pedido #{codigo_res})"
+        etiqueta_motivo = "Compra completada" if pagado >= total else "Pago con tarjeta"
+        desc = f"{etiqueta_motivo}: +{puntos_ganados} puntos (Pedido #{codigo_res})"
         cursor.execute(
             """
             INSERT INTO HISTORIAL_PUNTOS (
@@ -1089,6 +1148,89 @@ def _acreditar_puntos_fidelidad_si_corresponde(cursor, conexion, reserva_id):
         return puntos_ganados
     except Exception as e:
         app.logger.warning("No se pudieron acreditar puntos de fidelidad para reserva %s: %s", reserva_id, e)
+        return 0
+
+
+def _revertir_puntos_fidelidad_reserva(cursor, reserva_id, eliminar_historial=False, motivo_reversion="Reserva cancelada o rechazada"):
+    """
+    Revierte los puntos de fidelidad acumulados por una reserva cuando se rechaza,
+    cancela o elimina desde administración.
+    - Descuenta exactamente los puntos netos otorgados por esa reserva del saldo del cliente.
+    - Si eliminar_historial=True (borrado definitivo), elimina las entradas de HISTORIAL_PUNTOS
+      vinculadas a esa reserva para no dejar movimientos huérfanos.
+    - Si eliminar_historial=False (rechazo/cancelación), registra un movimiento REVERSION en
+      HISTORIAL_PUNTOS y reinicia puntos_otorgados = 0 en RESERVA.
+    """
+    try:
+        cursor.execute(
+            "SELECT id_cliente, codigo FROM RESERVA WHERE id_reserva = %s",
+            (reserva_id,),
+        )
+        res = cursor.fetchone()
+        if not res:
+            return 0
+
+        id_cliente = res.get("id_cliente") if isinstance(res, dict) else res[0]
+        codigo_res = res.get("codigo") if isinstance(res, dict) else res[1]
+
+        cursor.execute(
+            """
+            SELECT COALESCE(SUM(puntos), 0) AS neto
+            FROM HISTORIAL_PUNTOS
+            WHERE id_reserva = %s
+              AND COALESCE(tipo_movimiento, tipo) IN ('ACUMULACION', 'REVERSION')
+            """,
+            (reserva_id,),
+        )
+        row_neto = cursor.fetchone()
+        puntos_netos = int((row_neto.get("neto") if isinstance(row_neto, dict) else row_neto[0]) or 0)
+
+        if puntos_netos > 0 and id_cliente:
+            cursor.execute(
+                "SELECT COALESCE(puntos_fidelidad, 0) AS puntos_fidelidad FROM CLIENTE WHERE id_cliente = %s",
+                (id_cliente,),
+            )
+            cli = cursor.fetchone()
+            saldo_actual = int(((cli.get("puntos_fidelidad") if isinstance(cli, dict) else cli[0]) if cli else 0) or 0)
+            nuevo_saldo = max(0, saldo_actual - puntos_netos)
+
+            cursor.execute(
+                "UPDATE CLIENTE SET puntos_fidelidad = %s WHERE id_cliente = %s",
+                (nuevo_saldo, id_cliente),
+            )
+
+            if not eliminar_historial:
+                desc = f"{motivo_reversion}: -{puntos_netos} puntos (Pedido #{codigo_res})"
+                cursor.execute(
+                    """
+                    INSERT INTO HISTORIAL_PUNTOS (
+                        id_cliente, id_reserva, tipo, puntos, descripcion, saldo_resultante,
+                        fecha_registro, fecha, motivo, tipo_movimiento
+                    ) VALUES (%s, %s, 'REVERSION', %s, %s, %s, NOW(), NOW(), %s, 'REVERSION')
+                    """,
+                    (id_cliente, reserva_id, -puntos_netos, desc, nuevo_saldo, desc),
+                )
+
+            app.logger.info(
+                "Puntos revertidos por %s: -%d puntos a cliente %s por reserva %s (Nuevo saldo: %d)",
+                "eliminación" if eliminar_historial else "cancelación/rechazo",
+                puntos_netos,
+                id_cliente,
+                codigo_res,
+                nuevo_saldo,
+            )
+
+        if eliminar_historial:
+            cursor.execute("DELETE FROM HISTORIAL_PUNTOS WHERE id_reserva = %s", (reserva_id,))
+        else:
+            cursor.execute(
+                "UPDATE RESERVA SET puntos_otorgados = 0, fecha_puntos = NULL WHERE id_reserva = %s",
+                (reserva_id,),
+            )
+
+        return max(0, puntos_netos)
+    except Exception as e:
+        app.logger.warning("No se pudieron revertir puntos de fidelidad para reserva %s: %s", reserva_id, e)
         return 0
 
 
@@ -1153,22 +1295,18 @@ def _marcar_pago_aprobado(datos_webhook):
             conexion.rollback()
             return False
 
+        # Actualizar el monto pagado sin cambiar el estado a CONFIRMADA para que el administrador
+        # siempre pueda confirmar manualmente la reserva desde el panel.
         cursor.execute(
             """
             UPDATE RESERVA
-            SET monto_pagado = monto_pagado + %s,
-                estado = CASE
-                    WHEN monto_pagado + %s >= anticipo_requerido
-                         AND estado = 'PENDIENTE_PAGO' THEN 'CONFIRMADA'
-                    ELSE estado
-                END
+            SET monto_pagado = monto_pagado + %s
             WHERE id_reserva = %s
             """,
-            (pago["monto"], pago["monto"], pago["id_reserva"]),
+            (pago["monto"], pago["id_reserva"]),
         )
         _acreditar_puntos_fidelidad_si_corresponde(cursor, conexion, pago["id_reserva"])
         conexion.commit()
-        _notificar_reserva_confirmada(pago["id_reserva"])
         return True
     except mysql.connector.Error:
         if conexion:
@@ -3390,6 +3528,12 @@ def cancelar_reserva_cliente(codigo):
             "UPDATE RESERVA SET estado = 'CANCELADA' WHERE id_reserva = %s",
             (reserva["id_reserva"],),
         )
+        _revertir_puntos_fidelidad_reserva(
+            cursor,
+            reserva["id_reserva"],
+            eliminar_historial=False,
+            motivo_reversion="Reserva cancelada por el cliente",
+        )
         conexion.commit()
         flash("La reserva fue cancelada. Recuerda que los pagos realizados no son reembolsables.", "success")
         return redirect(url_for("reserva_registrada", codigo=codigo))
@@ -3578,7 +3722,17 @@ def pago_resultado():
         pago_row = cursor.fetchone()
 
         if pago_row:
-            # 1. Si el pago fue aprobado y estaba pendiente, registrarlo
+            puntos_ganados = 0
+            # Si Wompi no incluyó el parámetro de aprobación explícito, verificar contra la API
+            if not es_aprobada and es_aprobada_raw != "false" and ref_enlace:
+                try:
+                    estado_wompi = consultar_estado_enlace_wompi(ref_enlace)
+                    if estado_wompi.get("pagado"):
+                        es_aprobada = True
+                except Exception:
+                    pass
+
+            # 1. Si el pago fue aprobado, registrarlo (si estaba pendiente) y acreditar puntos
             if es_aprobada:
                 if pago_row.get("estado") != "PAGADO":
                     try:
@@ -3594,9 +3748,18 @@ def pago_resultado():
                         "UPDATE PAGO SET estado = 'PAGADO', fecha_pago = NOW(), referencia_wompi = %s WHERE id_pago = %s",
                         (ref_enlace or pago_row.get("referencia_wompi") or pago_row.get("referencia"), pago_row["id_pago"]),
                     )
+                    # Mantener el estado actual (PENDIENTE_PAGO) para que el administrador
+                    # pueda confirmar manualmente la reserva desde el panel de administración.
                     cursor.execute(
-                        "UPDATE RESERVA SET monto_pagado = %s WHERE id_reserva = %s",
+                        """
+                        UPDATE RESERVA
+                        SET monto_pagado = %s
+                        WHERE id_reserva = %s
+                        """,
                         (nuevo_pagado, pago_row["id_reserva"]),
+                    )
+                    puntos_ganados = _acreditar_puntos_fidelidad_si_corresponde(
+                        cursor, conexion, pago_row["id_reserva"]
                     )
                     conexion.commit()
 
@@ -3617,6 +3780,13 @@ def pago_resultado():
                             )
                         except Exception as err_m:
                             app.logger.warning("No se pudo enviar comprobante de pago con tarjeta: %s", err_m)
+                else:
+                    # El pago ya figuraba como PAGADO (p. ej. vía webhook); asegurar acreditación de puntos
+                    puntos_ganados = _acreditar_puntos_fidelidad_si_corresponde(
+                        cursor, conexion, pago_row["id_reserva"]
+                    )
+                    if puntos_ganados > 0:
+                        conexion.commit()
 
             # 2. Restaurar o confirmar siempre la sesión activa del cliente dueño de la reserva
             id_cli = pago_row.get("c_id_cliente") or pago_row.get("id_cliente")
@@ -3632,7 +3802,11 @@ def pago_resultado():
 
             if es_aprobada:
                 monto_pagado_txt = f"${Decimal(str(pago_row['monto'])):.2f}"
-                flash(f"¡Pago con tarjeta de {monto_pagado_txt} procesado con éxito! Tu reserva {pago_row['codigo']} está registrada.", "success")
+                msg_puntos = f" ¡Ganaste +{puntos_ganados} puntos de fidelidad!" if puntos_ganados > 0 else ""
+                flash(
+                    f"¡Pago con tarjeta de {monto_pagado_txt} procesado con éxito! Tu reserva {pago_row['codigo']} está registrada.{msg_puntos}",
+                    "success",
+                )
             else:
                 flash("La transacción con tarjeta no se completó o fue cancelada en la pasarela.", "info")
 
@@ -4317,7 +4491,8 @@ def api_admin_reserva(reserva_id):
                 conexion.rollback()
                 return jsonify({"error": "La reserva ya no existe."}), 404
 
-            # Eliminar registros relacionados para garantizar integridad referencial
+            # Revertir puntos acumulados y eliminar registros relacionados para garantizar integridad referencial
+            _revertir_puntos_fidelidad_reserva(cursor, reserva_id, eliminar_historial=True)
             cursor.execute("DELETE FROM PAGO WHERE id_reserva = %s", (reserva_id,))
             cursor.execute("DELETE FROM DETALLE_RESERVA WHERE id_reserva = %s", (reserva_id,))
             cursor.execute("DELETE FROM RESERVA WHERE id_reserva = %s", (reserva_id,))
@@ -4446,7 +4621,15 @@ def api_admin_reserva(reserva_id):
                     cursor.execute("UPDATE CANJE_FIDELIDAD SET fecha_entrega = NOW() WHERE id_reserva = %s", (reserva_id,))
             except Exception:
                 pass
-        _acreditar_puntos_fidelidad_si_corresponde(cursor, conexion, reserva_id)
+        if "estado" in datos and estado == "CANCELADA":
+            _revertir_puntos_fidelidad_reserva(
+                cursor,
+                reserva_id,
+                eliminar_historial=False,
+                motivo_reversion="Reserva cancelada desde administración",
+            )
+        else:
+            _acreditar_puntos_fidelidad_si_corresponde(cursor, conexion, reserva_id)
         conexion.commit()
 
         # Notificaciones por correo según el cambio de estado
@@ -4533,6 +4716,7 @@ def api_admin_marcar_pago(reserva_id):
             """,
             (reserva_id,),
         )
+        _acreditar_puntos_fidelidad_si_corresponde(cursor, conexion, reserva_id)
         conexion.commit()
 
         # Enviar correo electrónico de confirmación al cliente
@@ -4589,6 +4773,12 @@ def api_admin_rechazar_reserva(reserva_id):
         cursor.execute(
             "UPDATE PAGO SET estado = 'CANCELADO' WHERE id_reserva = %s AND estado = 'PENDIENTE'",
             (reserva_id,),
+        )
+        _revertir_puntos_fidelidad_reserva(
+            cursor,
+            reserva_id,
+            eliminar_historial=False,
+            motivo_reversion="Reserva rechazada",
         )
         conexion.commit()
 
@@ -4817,8 +5007,8 @@ def api_admin_verificar_pago_wompi(reserva_id):
                 pass
             monto_cobrado = Decimal(str(pago["monto"])).quantize(Decimal("0.01"))
             pagado_actual = Decimal(str(pago["monto_pagado"] or 0)).quantize(Decimal("0.01"))
-            nuevo_pagado = (pagado_actual + monto_cobrado).quantize(Decimal("0.01"))
             total = Decimal(str(pago["total"] or 0)).quantize(Decimal("0.01"))
+            nuevo_pagado = min(total, (pagado_actual + monto_cobrado).quantize(Decimal("0.01")))
 
             cursor.execute(
                 """
@@ -4839,7 +5029,7 @@ def api_admin_verificar_pago_wompi(reserva_id):
                 """,
                 (nuevo_pagado, reserva_id),
             )
-            _acreditar_puntos_fidelidad_si_corresponde(cursor, conexion, reserva_id)
+            puntos_acreditados = _acreditar_puntos_fidelidad_si_corresponde(cursor, conexion, reserva_id)
             conexion.commit()
 
             correo_cli = pago.get("correo_cliente")
@@ -4865,6 +5055,7 @@ def api_admin_verificar_pago_wompi(reserva_id):
                 "monto": float(monto_cobrado),
                 "nuevo_pagado": float(nuevo_pagado),
                 "total": float(total),
+                "puntos_acreditados": puntos_acreditados,
                 "mensaje": f"¡Pago de ${monto_cobrado:.2f} verificado con éxito en Wompi y registrado!",
             })
 
@@ -4971,7 +5162,7 @@ def api_admin_marcar_cobro_tarjeta_manual(reserva_id):
             """,
             (nuevo_pagado, reserva_id),
         )
-        _acreditar_puntos_fidelidad_si_corresponde(cursor, conexion, reserva_id)
+        puntos_acreditados = _acreditar_puntos_fidelidad_si_corresponde(cursor, conexion, reserva_id)
         conexion.commit()
 
         correo_cli = reserva.get("correo_cliente")
@@ -4996,6 +5187,7 @@ def api_admin_marcar_cobro_tarjeta_manual(reserva_id):
             "monto": float(monto_cobro),
             "nuevo_pagado": float(nuevo_pagado),
             "saldo_restante": float(max(Decimal("0.00"), total - nuevo_pagado)),
+            "puntos_acreditados": puntos_acreditados,
             "mensaje": f"Cobro con tarjeta de ${monto_cobro:.2f} registrado exitosamente.",
         })
 
